@@ -36,6 +36,8 @@ import java.util.function.Consumer;
 final class FirebaseLink implements Link {
     private static final String TAG = "FirebaseLink";
     private static final int OUTBOUND_BUFFER_MAX = 1000;
+    /** Refresh presence so the server lastSeen stays fresh (server stale timeout is 90s). */
+    private static final int PRESENCE_HEARTBEAT_MS = 20_000;
 
     private final String deviceId;
     private final String baseUrl;
@@ -52,6 +54,7 @@ final class FirebaseLink implements Link {
     private String lastOrderKey = null;
     private volatile Consumer<String> orderListener;
     private volatile Thread sseThread;
+    private final AtomicBoolean presenceHeartbeatStarted = new AtomicBoolean(false);
 
     private static final class PendingItem {
         final String event;
@@ -76,6 +79,7 @@ final class FirebaseLink implements Link {
         connected.set(true);
         flushPending();
         io.execute(this::writePresenceOnline);
+        startPresenceHeartbeat();
         startSse();
         startOrderPoll();
     }
@@ -84,7 +88,10 @@ final class FirebaseLink implements Link {
         connected.set(c);
         if (c) {
             flushPending();
+            io.execute(this::writePresenceOnline);
             startSse();
+        } else {
+            io.execute(this::writePresenceOffline);
         }
     }
 
@@ -160,9 +167,7 @@ final class FirebaseLink implements Link {
         shutdown.set(true);
         connected.set(false);
         try {
-            putJson(
-                    path("devices/" + deviceId + "/presence"),
-                    new JSONObject().put("online", false).put("ts", System.currentTimeMillis()).toString());
+            writePresenceOffline();
         } catch (Exception ignored) {
         }
         Thread t = sseThread;
@@ -182,6 +187,37 @@ final class FirebaseLink implements Link {
         } catch (Exception e) {
             Log.w(TAG, "presence write failed", e);
         }
+    }
+
+    private void writePresenceOffline() {
+        try {
+            JSONObject presence = new JSONObject();
+            presence.put("online", false);
+            presence.put("ts", System.currentTimeMillis());
+            putJson(path("devices/" + deviceId + "/presence"), presence.toString());
+        } catch (Exception e) {
+            Log.w(TAG, "presence offline write failed", e);
+        }
+    }
+
+    /** Periodically rewrite presence so server lastSeen stays within the stale window. */
+    private void startPresenceHeartbeat() {
+        if (!presenceHeartbeatStarted.compareAndSet(false, true)) return;
+        io.execute(
+                () -> {
+                    while (!shutdown.get()) {
+                        try {
+                            Thread.sleep(PRESENCE_HEARTBEAT_MS);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                        if (shutdown.get()) break;
+                        if (connected.get()) {
+                            writePresenceOnline();
+                        }
+                    }
+                });
     }
 
     private void writeEvent(String event, String data) {
