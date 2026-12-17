@@ -538,11 +538,18 @@ class SocketService {
   }
 
   getOnlineCount(): number {
-    return this.sockets.size;
+    let count = this.sockets.size;
+    for (const [id, link] of this.links) {
+      if (this.sockets.has(id)) continue;
+      if (link instanceof FirebaseDeviceLink && link.isConnected()) count += 1;
+    }
+    return count;
   }
 
   isClientConnected(clientId: string): boolean {
-    return this.sockets.has(clientId);
+    if (this.sockets.has(clientId)) return true;
+    const link = this.links.get(clientId);
+    return link instanceof FirebaseDeviceLink && link.isConnected();
   }
 
   getIO(): SocketIOServer {
@@ -605,8 +612,23 @@ class SocketService {
     const db = getDb();
     const online = db.select({ id: clients.id }).from(clients).where(eq(clients.online, true)).all();
     const now = new Date();
+    // Firebase devices without a fresh presence for 90s are treated as stale.
+    const firebaseStaleMs = 90_000;
     for (const client of online) {
+      // Still connected over Socket.IO
       if (this.sockets.has(client.id)) continue;
+
+      const link = this.links.get(client.id);
+      if (link instanceof FirebaseDeviceLink && link.isConnected()) {
+        const row = db.select({ lastSeen: clients.lastSeen }).from(clients).where(eq(clients.id, client.id)).get();
+        const lastSeenMs = row?.lastSeen ? new Date(row.lastSeen).getTime() : 0;
+        if (Date.now() - lastSeenMs < firebaseStaleMs) {
+          continue; // Firebase presence still fresh
+        }
+        // Stale Firebase presence -> force offline
+        link.setOnline(false);
+      }
+
       db.update(clients).set({ online: false, lastSeen: now }).where(eq(clients.id, client.id)).run();
       this.emitPanel(this.panelRoomsFor(client.id), 'client:disconnect', { id: client.id });
     }
@@ -658,6 +680,26 @@ class SocketService {
       link.setOnline(online);
       const model = String((meta as Record<string, unknown> | undefined)?.model ?? '');
       log.info(`[firebase-bridge] presence device=${deviceId} online=${online}`);
+
+      // Keep a stable connId mapping for Firebase devices (used by getDeviceContext).
+      const fbConnId = `fb:${deviceId}`;
+      if (online) {
+        this.deviceConnId.set(deviceId, fbConnId);
+        if (!this.connCtx.has(fbConnId)) {
+          this.connCtx.set(fbConnId, {
+            connId: fbConnId,
+            deviceId,
+            ownerId: this.resolveOwner(deviceId),
+            protoVersion: 2,
+            streamRegistry: this.streams,
+            replyCommand: (cmdId, summary) => this.replyCommand(deviceId, cmdId, summary),
+            replyError: (cmdId, errorMessage) => this.replyError(deviceId, cmdId, errorMessage),
+            broadcastPanel: (event, data, binary) => this.panel!.broadcast(deviceId, event, data, binary),
+            broadcastTyped: (type, action, data) =>
+              this.panel!.broadcast(deviceId, 'client:data', { ...data, type, action }),
+          });
+        }
+      }
 
       try {
         const db = getDb();
@@ -732,6 +774,7 @@ class SocketService {
             this.panel!.broadcast(deviceId, 'client:data', { ...data, type, action }),
         };
         this.connCtx.set(connId, ctx);
+        this.deviceConnId.set(deviceId, connId);
       }
       if (channel === 'order') {
         this.onOrder(ctx.connId, deviceId, payload, link, ctx);
